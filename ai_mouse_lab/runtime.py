@@ -187,6 +187,106 @@ def _event_timeline(
     return events
 
 
+QUALITY_TARGET = 9.0
+QUALITY_ATTEMPTS = 8
+
+
+def _quality_report(trial: Mapping[str, Any]) -> dict[str, Any]:
+    """Score one generated route for obvious runtime degeneracy.
+
+    This is deliberately a broad guard rail, not a claim that a route is
+    indistinguishable from a human. It rejects trajectories that are too
+    straight, physically implausible, miss the target, or have odd click timing.
+    """
+    derived = trial.get("derived", {})
+    if not isinstance(derived, Mapping):
+        return {
+            "score": 0.0,
+            "passed": False,
+            "reasons": ["missing derived metrics"],
+        }
+
+    score = 10.0
+    reasons: list[str] = []
+
+    def penalty(amount: float, reason: str) -> None:
+        nonlocal score
+        score -= amount
+        reasons.append(reason)
+
+    efficiency = float(derived.get("path_efficiency", 0.0) or 0.0)
+    reaction_ms = float(derived.get("reaction_ms", 0.0) or 0.0)
+    movement_ms = float(derived.get("movement_time_ms", 0.0) or 0.0)
+    click_delay_ms = float(derived.get("click_delay_ms", 0.0) or 0.0)
+    hold_ms = float(derived.get("hold_ms", 0.0) or 0.0)
+    peak_speed = float(derived.get("peak_speed_px_s", 0.0) or 0.0)
+    click_error = float(derived.get("click_error_px", 0.0) or 0.0)
+    radius = max(1.0, float(trial.get("target", {}).get("radius", 1.0) or 1.0))
+    correction_count = int(derived.get("correction_count", 0) or 0)
+    route_points = len(trial.get("points", []))
+
+    if efficiency <= 0.0:
+        penalty(4.0, "invalid path efficiency")
+    elif efficiency < 0.68:
+        penalty(1.4, "route is excessively indirect")
+    elif efficiency < 0.76:
+        penalty(0.6, "route is unusually indirect")
+    elif efficiency > 0.9985:
+        penalty(1.2, "route is almost perfectly straight")
+    elif efficiency > 0.995:
+        penalty(0.45, "route is very straight")
+
+    if reaction_ms < 55.0:
+        penalty(1.2, "reaction time below runtime floor")
+    elif reaction_ms > 900.0:
+        penalty(0.4, "reaction time unusually long")
+
+    if movement_ms < 120.0:
+        penalty(0.9, "movement completes unusually quickly")
+    elif movement_ms > 3200.0:
+        penalty(0.5, "movement takes unusually long")
+
+    if click_delay_ms < 20.0:
+        penalty(0.5, "click follows target entry too quickly")
+    elif click_delay_ms > 420.0:
+        penalty(0.5, "click delay after target entry is unusually long")
+
+    if hold_ms < 18.0 or hold_ms > 260.0:
+        penalty(0.45, "mouse hold duration is outside the broad runtime band")
+
+    if peak_speed > 11500.0:
+        penalty(1.6, "measured peak speed exceeds runtime cap")
+
+    if click_error > radius:
+        penalty(2.2, "final click lands outside target radius")
+
+    if correction_count > 3:
+        penalty(0.45, "too many target-entry corrections")
+
+    if route_points < 12:
+        penalty(0.8, "route has too few generated points")
+
+    score = round(max(0.0, min(10.0, score)), 2)
+    return {
+        "score": score,
+        "target": QUALITY_TARGET,
+        "passed": score >= QUALITY_TARGET,
+        "reasons": reasons,
+        "metrics": {
+            "path_efficiency": round(efficiency, 4),
+            "reaction_ms": round(reaction_ms, 3),
+            "movement_time_ms": round(movement_ms, 3),
+            "click_delay_ms": round(click_delay_ms, 3),
+            "hold_ms": round(hold_ms, 3),
+            "peak_speed_px_s": round(peak_speed, 3),
+            "click_error_px": round(click_error, 3),
+            "target_radius_px": round(radius, 3),
+            "correction_count": correction_count,
+            "route_points": route_points,
+        },
+    }
+
+
 def create_plan(
     start: Sequence[float],
     target: Mapping[str, Any] | Sequence[float],
@@ -198,10 +298,11 @@ def create_plan(
     seed: int | None = None,
     coordinate_size: Sequence[float] = (VIRTUAL_WIDTH, VIRTUAL_HEIGHT),
 ) -> dict[str, Any]:
-    """Create a complete, executable mouse timeline for one target.
+    """Create a complete executable mouse timeline for one target.
 
-    The returned event list preserves generated reaction time, every route sample,
-    click delay, mouse-down duration and any generated miss/recovery clicks.
+    Normal runtime calls use a small quality gate: several independent
+    candidates may be generated and the first route scoring >= 9/10 is used.
+    Explicit seeds remain deterministic and are scored without retrying.
     """
     if profile is not None and profile_path is not None:
         raise ValueError("pass profile or profile_path, not both")
@@ -219,34 +320,59 @@ def create_plan(
         raise ValueError("coordinate_size must have positive width and height")
     scale_x = VIRTUAL_WIDTH / width
     scale_y = VIRTUAL_HEIGHT / height
-
-    actual_seed = int(seed) if seed is not None else int.from_bytes(os.urandom(8), "big")
-    target_generator = random.Random(actual_seed ^ 0x7A26E91D)
     start_x, start_y = _point(start, "start")
-    target_x, target_y, radius, bounds = _target_circle(
-        target,
-        target_radius,
-        padding_px,
-        target_generator,
-    )
-    model_start_x = start_x * scale_x
-    model_start_y = start_y * scale_y
-    model_target_x = target_x * scale_x
-    model_target_y = target_y * scale_y
-    model_radius = radius * min(scale_x, scale_y)
-    generator_plan = {
-        "schema_version": 3,
-        "seed": actual_seed,
-        "targets": [
-            {
-                "index": 0,
-                "start": [model_start_x, model_start_y],
-                "target": [model_target_x, model_target_y],
-                "radius": model_radius,
-            }
-        ],
-    }
-    trial = simulate(generator_plan, loaded_profile, seed=actual_seed)[0]
+
+    def build_candidate(candidate_seed: int) -> tuple[dict[str, Any], dict[str, float]]:
+        target_generator = random.Random(candidate_seed ^ 0x7A26E91D)
+        target_x, target_y, radius, bounds = _target_circle(
+            target,
+            target_radius,
+            padding_px,
+            target_generator,
+        )
+        generator_plan = {
+            "schema_version": 3,
+            "seed": candidate_seed,
+            "targets": [
+                {
+                    "index": 0,
+                    "start": [start_x * scale_x, start_y * scale_y],
+                    "target": [target_x * scale_x, target_y * scale_y],
+                    "radius": radius * min(scale_x, scale_y),
+                }
+            ],
+        }
+        trial = simulate(generator_plan, loaded_profile, seed=candidate_seed)[0]
+        return trial, bounds
+
+    attempts = 1 if seed is not None else QUALITY_ATTEMPTS
+    best: tuple[float, int, dict[str, Any], dict[str, float], dict[str, Any]] | None = None
+
+    for attempt in range(1, attempts + 1):
+        candidate_seed = (
+            int(seed)
+            if seed is not None
+            else int.from_bytes(os.urandom(8), "big")
+        )
+        trial, bounds = build_candidate(candidate_seed)
+        quality = _quality_report(trial)
+        quality["attempt"] = attempt
+
+        score = float(quality["score"])
+        candidate = (score, candidate_seed, trial, bounds, quality)
+        if best is None or score > best[0]:
+            best = candidate
+
+        if bool(quality["passed"]):
+            break
+
+    if best is None:
+        raise RuntimeError("mouse quality gate produced no candidate")
+
+    _score, actual_seed, trial, bounds, quality = best
+    quality["attempts_used"] = int(quality.get("attempt", 1))
+    quality["max_attempts"] = attempts
+
     events = _event_timeline(trial, scale_x=scale_x, scale_y=scale_y)
 
     return {
@@ -261,6 +387,7 @@ def create_plan(
         "model_coordinate_size": {"width": VIRTUAL_WIDTH, "height": VIRTUAL_HEIGHT},
         "events": events,
         "duration_ms": max(float(event["t_ms"]) for event in events),
+        "quality": quality,
         "trial": trial,
     }
 
@@ -279,6 +406,8 @@ def manifest() -> dict[str, Any]:
             "overshoot",
             "corrections",
             "miss_recovery",
+            "quality_gate",
+            "quality_telemetry",
         ],
     }
 
