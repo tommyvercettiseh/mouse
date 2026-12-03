@@ -4,5 +4,10 @@
   "entry": "Start AI Mouse Lab.bat",
   "version": "0.15.1",
   "category": "tool",
-  "notes": "Aim Lab personal Mouse provider with varied rectangle targeting and a progressively slowed, accurate natural landing phase."
+  "notes": "Aim Lab personal Mouse provider with varied rectangle targeting and a progressively slowed, accurate natural landing phase.",
+  "schema_version": 1,
+  "runtime": {
+    "start_command": "Start AI Mouse Lab.bat"
+  },
+  "deployment": {}
 }
