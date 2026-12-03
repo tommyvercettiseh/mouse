@@ -1,0 +1,13 @@
+name: Project contract
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: tommyvercettiseh/turbo-repo-launcher/.github/actions/project-contract@317a549b83c7d7f5703818d89c37b846854dd969
